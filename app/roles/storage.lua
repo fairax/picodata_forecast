@@ -11,10 +11,7 @@ local function init(opts)
     box.func[name]:call()
     box.schema.func.create(CACHE_RPC_PROC, {language = 'C', if_not_exists = true})
     box.schema.func.create(CONFIG_PROC, {language = 'C', if_not_exists = true})
-
-    rawset(_G, 'rpc_handler', function(path, ctx, mp_request)
-        return box.func[CACHE_RPC_PROC]:call({path, ctx, mp_request})
-    end)
+    
     return true
 end
 
@@ -38,6 +35,9 @@ local function apply_config(conf, opts)
     if not opts.is_master then
         return true
     end
+    rawset(_G, 'rpc_handler', function(path, ctx, mp_request)
+        return box.func[CACHE_RPC_PROC]:call({path, ctx, mp_request})
+    end)
     return box.func[CONFIG_PROC]:call({
         conf.forecast_storage == nil and box.NULL or conf.forecast_storage,
     })

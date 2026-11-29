@@ -183,6 +183,7 @@ fn get_cache_entry(coordinates: Coordinates) -> tarantool::Result<Option<ByteBuf
         space.delete(&key)?;
         return Ok(None);
     }
+    // A hit refreshes the LRU position while the original expiration time still applies.
     space.update(&key, [("=", "last_access", now)])?;
     Ok(Some(entry.body))
 }
@@ -234,6 +235,7 @@ fn oldest_cache_entry(space: &Space, index_name: &str) -> tarantool::Result<Opti
             format!("Cache index '{index_name}' does not exist"),
         )
     })?;
+    // An empty key selects the minimum across the entire index without scanning the space.
     index.min(&())?.map(|tuple| tuple.decode()).transpose()
 }
 

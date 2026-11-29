@@ -73,6 +73,7 @@ pub fn router_init() -> tarantool::Result<bool> {
 fn parse_coordinates(query: &str) -> Option<Vec<Coordinates>> {
     let mut latitudes = None;
     let mut longitudes = None;
+    // Only coordinates contribute to the cache key, so reject other parameters.
     for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
         let list = match name.as_ref() {
             "latitude" => &mut latitudes,
@@ -84,6 +85,7 @@ fn parse_coordinates(query: &str) -> Option<Vec<Coordinates>> {
     let mut latitudes = latitudes.as_deref()?.split(',');
     let mut longitudes = longitudes.as_deref()?.split(',');
     let mut coordinates = Vec::new();
+    // Pair by position and reject a request if either list runs out early.
     loop {
         let (latitude, longitude) = match (latitudes.next(), longitudes.next()) {
             (Some(latitude), Some(longitude)) => (latitude, longitude),
@@ -92,6 +94,7 @@ fn parse_coordinates(query: &str) -> Option<Vec<Coordinates>> {
         };
         let latitude = latitude.parse::<f64>().ok()?;
         let longitude = longitude.parse::<f64>().ok()?;
+        // The cache lookup uses these values as index keys before upstream validation runs.
         if !latitude.is_finite() || !longitude.is_finite() {
             return None;
         }
@@ -111,12 +114,14 @@ fn fetch_forecasts(coordinates: &[Coordinates]) -> Response {
         return forecast_response(200, body);
     }
 
+    // On any miss, fetch the full batch so Open-Meteo builds the response in request order.
     let (status, body) = match fetch_upstream_forecast(coordinates) {
         Ok(response) => response,
         Err(response) => return response,
     };
 
     if (200..300).contains(&status) {
+        // Parsing populates the cache. The client still gets the original upstream body.
         let Some(forecasts) = parse_forecasts(&body) else {
             return forecast_response(200, body);
         };
@@ -164,25 +169,41 @@ fn fetch_upstream_forecast(coordinates: &[Coordinates]) -> Result<(u16, Vec<u8>)
         .append_pair("longitude", &longitudes);
 
     let client = fibreq::ClientBuilder::new().build();
-    let result = client.get(url.as_str()).and_then(|request| {
-        let mut upstream = request
-            .tls_timeout(timeout)
-            .request_timeout(timeout)
-            .response_timeout(timeout)
-            .send()?;
-        let status = upstream.status();
-        if status.is_server_error() {
-            return Ok(None);
-        }
-        Ok(Some((u16::from(status), upstream.bytes()?)))
-    });
+    let mut upstream = client
+        .get(url.as_str())
+        .map_err(upstream_error)?
+        .tls_timeout(timeout)
+        .request_timeout(timeout)
+        .response_timeout(timeout)
+        .send()
+        .map_err(upstream_error)?;
 
-    match result {
-        Ok(Some(response)) => Ok(response),
-        Err(err) if matches!(*err, fibreq::Error::Timeout) => {
-            Err(error_response(504, "Open-Meteo request timed out"))
+    let status = upstream.status();
+    if status.is_server_error() {
+        // Keep the upstream status and send a local error message without reading its body.
+        let status = u16::from(status);
+        tarantool::say_warn!("Open-Meteo returned HTTP {status}");
+        return Err(error_response(u32::from(status), "Open-Meteo request failed"));
+    }
+
+    let body = upstream.bytes().map_err(upstream_error)?;
+    Ok((u16::from(status), body))
+}
+
+fn upstream_error(error: Box<fibreq::Error>) -> Response {
+    match error.as_ref() {
+        fibreq::Error::URL(_) | fibreq::Error::UnsupportedSchema | fibreq::Error::EmptyHost => {
+            tarantool::say_error!("Failed to build Open-Meteo request: {error}");
+            error_response(500, "Internal server error")
         }
-        _ => Err(error_response(502, "Open-Meteo request failed")),
+        fibreq::Error::Timeout => {
+            tarantool::say_warn!("Open-Meteo request timed out: {error}");
+            error_response(504, "Open-Meteo request timed out")
+        }
+        _ => {
+            tarantool::say_warn!("Open-Meteo request failed: {error}");
+            error_response(502, "Open-Meteo request failed")
+        }
     }
 }
 
@@ -197,13 +218,13 @@ fn read_cached_forecasts(
     let mut response = vec![b'['];
     for (position, (&point, &bucket_id)) in coordinates.iter().zip(bucket_ids).enumerate() {
         let body = read_cache(bucket_id?, point)?;
-        // Cache writes store compact JSON objects without location_id.
         if position == 0 {
             // The first forecast omits location_id, matching Open-Meteo's JSON format.
             response.extend_from_slice(&body);
             continue;
         }
 
+        // Cached objects have fields and omit location_id, so splice it in without decoding JSON.
         response.extend_from_slice(b",{\"location_id\":");
         response.extend_from_slice(position.to_string().as_bytes());
         response.push(b',');
@@ -218,6 +239,8 @@ fn cache_forecasts(
     bucket_ids: &[Option<i64>],
     forecasts: Vec<Forecast>,
 ) {
+    // Open-Meteo reports grid-cell centers in the body. Use request coordinates as cache keys.
+    // This relies on Open-Meteo returning the forecasts in request order.
     for ((&point, &bucket_id), mut forecast) in coordinates.iter().zip(bucket_ids).zip(forecasts) {
         if let Some(bucket_id) = bucket_id {
             // The location ID belongs to this batch, not the cached coordinate pair.
