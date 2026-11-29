@@ -14,12 +14,14 @@ use url::Url;
 
 const OPEN_METEO_FORECAST_URL_DEFAULT: &str = "https://api.open-meteo.com/v1/forecast";
 const OPEN_METEO_TIMEOUT_DEFAULT: Duration = Duration::from_secs(10);
+const OPEN_METEO_HOURLY_DEFAULT: &str = "temperature_2m";
 
 type Forecast = Map<String, Value>;
 
 struct ForecastConfig {
     upstream_url: Url,
     upstream_timeout: Duration,
+    hourly: String,
 }
 
 thread_local! {
@@ -28,6 +30,7 @@ thread_local! {
     static FORECAST_CONFIG: RefCell<ForecastConfig> = RefCell::new(ForecastConfig {
         upstream_url: Url::parse(OPEN_METEO_FORECAST_URL_DEFAULT).expect("valid default Open-Meteo URL"),
         upstream_timeout: OPEN_METEO_TIMEOUT_DEFAULT,
+        hourly: OPEN_METEO_HOURLY_DEFAULT.to_owned(),
     });
 }
 
@@ -150,9 +153,13 @@ fn parse_forecasts(body: &[u8]) -> Option<Vec<Forecast>> {
 }
 
 fn fetch_upstream_forecast(coordinates: &[Coordinates]) -> Result<(u16, Vec<u8>), Response> {
-    let (mut url, timeout) = FORECAST_CONFIG.with(|config| {
+    let (mut url, timeout, hourly) = FORECAST_CONFIG.with(|config| {
         let config = config.borrow();
-        (config.upstream_url.clone(), config.upstream_timeout)
+        (
+            config.upstream_url.clone(),
+            config.upstream_timeout,
+            config.hourly.clone(),
+        )
     });
     let latitudes = coordinates
         .iter()
@@ -166,7 +173,8 @@ fn fetch_upstream_forecast(coordinates: &[Coordinates]) -> Result<(u16, Vec<u8>)
         .join(",");
     url.query_pairs_mut()
         .append_pair("latitude", &latitudes)
-        .append_pair("longitude", &longitudes);
+        .append_pair("longitude", &longitudes)
+        .append_pair("hourly", &hourly);
 
     let client = fibreq::ClientBuilder::new().build();
     let mut upstream = client
@@ -302,6 +310,7 @@ fn error_response(status: u32, message: &str) -> Response {
 struct ForecastSettings {
     upstream_url: Option<String>,
     upstream_timeout_seconds: Option<u64>,
+    hourly: Option<Vec<String>>,
 }
 
 impl ForecastSettings {
@@ -309,6 +318,7 @@ impl ForecastSettings {
         Ok(ForecastConfig {
             upstream_url: Self::parse_upstream_url(self.upstream_url.as_deref())?,
             upstream_timeout: Self::parse_upstream_timeout(self.upstream_timeout_seconds)?,
+            hourly: Self::parse_hourly(self.hourly)?,
         })
     }
 
@@ -337,5 +347,19 @@ impl ForecastSettings {
             )
             .into()),
         }
+    }
+
+    fn parse_hourly(hourly: Option<Vec<String>>) -> tarantool::Result<String> {
+        let Some(variables) = hourly else {
+            return Ok(OPEN_METEO_HOURLY_DEFAULT.to_owned());
+        };
+        if variables.is_empty() {
+            return Err(BoxError::new(
+                TarantoolErrorCode::IllegalParams,
+                "forecast_router.hourly must be a non-empty list of variable names",
+            )
+            .into());
+        }
+        Ok(variables.join(","))
     }
 }
