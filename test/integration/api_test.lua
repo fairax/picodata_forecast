@@ -5,37 +5,66 @@ local helper = require('test.helper')
 local http_server = require('http.server')
 local json = require('json')
 
-local HOURLY_VARIABLES = {'temperature_2m', 'relative_humidity_2m'}
+local CURRENT_VARIABLES = {'temperature_2m', 'relative_humidity_2m', 'weather_code'}
+local INCOMPLETE_FORECAST = {latitude = 89, timezone = 'GMT'}
 
 local function forecast_for(latitude, longitude)
     return {
         latitude = latitude,
         longitude = longitude,
-        hourly = {
-            time = {'2024-01-01T00:00'},
-            temperature_2m = {latitude},
-            relative_humidity_2m = {50},
+        current_units = {
+            time = 'iso8601', interval = 'seconds',
+            temperature_2m = '°C', relative_humidity_2m = '%', weather_code = 'wmo code',
+        },
+        current = {
+            time = '2024-01-01T00:00',
+            interval = 900,
+            temperature_2m = latitude,
+            relative_humidity_2m = 50,
+            weather_code = json.NULL,
         },
     }
+end
+
+local function upstream_forecast_for(latitude, longitude)
+    local forecast = forecast_for(latitude, longitude)
+    forecast.timezone = 'GMT'
+    forecast.current.unrequested = {unexpected = true}
+    forecast.current_units.unrequested = 'unit'
+    return forecast
 end
 
 local function start_upstream()
     local upstream = http_server.new('127.0.0.1', 0)
     upstream:route({method = 'GET', path = '/v1/forecast'}, function(req)
         local query = req:query_param()
+        if query.latitude == '91' then
+            return {status = 422, body = 'Upstream error details'}
+        end
+        if query.latitude == '88,87' then
+            return req:render({json = {upstream_forecast_for(88, 10)}})
+        end
         if query.latitude == '90' then
             return {status = 503, body = 'Mock upstream unavailable'}
+        end
+        if query.latitude == tostring(INCOMPLETE_FORECAST.latitude) then
+            return req:render({json = INCOMPLETE_FORECAST})
         end
 
         local latitudes = query.latitude:split(',')
         local longitudes = query.longitude:split(',')
         local forecasts = {}
         for i, latitude in ipairs(latitudes) do
-            local forecast = forecast_for(tonumber(latitude), tonumber(longitudes[i]))
+            local forecast = upstream_forecast_for(tonumber(latitude), tonumber(longitudes[i]))
             if i > 1 then
                 forecast.location_id = i - 1
             end
-            table.insert(forecasts, forecast)
+            table.insert(forecasts, 1, forecast)
+        end
+        if query.latitude == '86,85' then
+            forecasts[1].location_id = 0
+        elseif query.latitude == '84,83' then
+            forecasts[1].location_id = 2
         end
         return req:render({json = #forecasts == 1 and forecasts[1] or forecasts})
     end)
@@ -49,7 +78,7 @@ g.before_all(function(cg)
     cg.cluster = helper.cluster
     cg.cluster:start()
     local response = cg.cluster:upload_config({
-        forecast_router = {upstream_url = upstream_url, hourly = HOURLY_VARIABLES},
+        forecast_router = {upstream_url = upstream_url, current = CURRENT_VARIABLES},
     })
     t.assert_equals(response.status, 200)
 end)
@@ -96,6 +125,15 @@ g.test_forecast_caches_batch_in_request_order = function(cg)
     t.assert_equals(forecast_request(cg, 'latitude=4&longitude=20', 'MISS'), first)
     t.assert_equals(forecast_request(cg, query, 'MISS'), expected)
     t.assert_equals(forecast_request(cg, query, 'HIT'), expected)
+    t.assert_equals(forecast_request(cg, 'latitude=3&longitude=30', 'HIT'), forecast_for(3, 30))
+end
+
+g.test_forecast_rejects_comma_separated_current_config_entries = function(cg)
+    local response = cg.cluster:upload_config({
+        forecast_router = {current = {'temperature_2m,weather_code'}},
+    }, {raise = false})
+
+    t.assert_str_contains(response.body, 'one variable name per entry, without commas')
 end
 
 g.test_forecast_rejects_invalid_queries = function(cg)
@@ -104,12 +142,39 @@ g.test_forecast_rejects_invalid_queries = function(cg)
         'latitude=1',
         'latitude=1,2&longitude=10',
         'latitude=invalid&longitude=10',
-        'latitude=1&longitude=10&hourly=temperature_2m',
+        'latitude=1&longitude=10&current=temperature_2m',
     }) do
         local response = server:http_request('get', '/forecast?' .. query, {raise = false})
         t.assert_equals(response.status, 400, query)
         t.assert_equals(response.headers['x-cache'], nil, query)
     end
+end
+
+g.test_forecast_rejects_invalid_upstream_responses = function(cg)
+    local server = cg.cluster.main_server
+    for _, query in ipairs({
+        'latitude=89&longitude=10',
+        'latitude=88,87&longitude=10,10',
+        'latitude=86,85&longitude=10,10',
+        'latitude=84,83&longitude=10,10',
+    }) do
+        for _ = 1, 2 do
+            local response = server:http_request('get', '/forecast?' .. query, {raise = false})
+            t.assert_equals(response.status, 502)
+            t.assert_equals(response.body, 'Invalid Open-Meteo forecast response')
+            t.assert_equals(response.headers['x-cache'], nil)
+        end
+    end
+    t.assert_equals(forecast_request(cg, 'latitude=88&longitude=10', 'MISS'), forecast_for(88, 10))
+end
+
+g.test_forecast_hides_upstream_client_error_body = function(cg)
+    local response = cg.cluster.main_server:http_request(
+        'get', '/forecast?latitude=91&longitude=10', {raise = false}
+    )
+    t.assert_equals(response.status, 422)
+    t.assert_equals(response.body, 'Open-Meteo request failed')
+    t.assert_equals(response.headers['x-cache'], nil)
 end
 
 g.test_forecast_reports_upstream_failure = function(cg)

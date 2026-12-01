@@ -1,10 +1,12 @@
 use super::storage::{Coordinates, CACHE_GET_ROUTE, CACHE_PUT_ROUTE};
+use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteBuf, Bytes};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use shors::transport::http::{route::Builder, server::Server, Request, Response};
 use shors::transport::rpc::client;
 use shors::transport::Context;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::time::Duration;
 use tarantool::error::{BoxError, TarantoolErrorCode};
@@ -14,14 +16,32 @@ use url::Url;
 
 const OPEN_METEO_FORECAST_URL_DEFAULT: &str = "https://api.open-meteo.com/v1/forecast";
 const OPEN_METEO_TIMEOUT_DEFAULT: Duration = Duration::from_secs(10);
-const OPEN_METEO_HOURLY_DEFAULT: &str = "temperature_2m";
+const OPEN_METEO_CURRENT_DEFAULT: &str = "temperature_2m";
 
-type Forecast = Map<String, Value>;
+#[derive(Deserialize, Serialize)]
+struct Forecast {
+    latitude: f64,
+    longitude: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location_id: Option<usize>,
+    current: CurrentForecast,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_units: Option<BTreeMap<String, Value>>,
+}
 
+#[derive(Deserialize, Serialize)]
+struct CurrentForecast {
+    time: String,
+    interval: u32,
+    #[serde(flatten)]
+    variables: BTreeMap<String, Value>,
+}
+
+#[derive(Clone)]
 struct ForecastConfig {
     upstream_url: Url,
     upstream_timeout: Duration,
-    hourly: String,
+    current: Vec<String>,
 }
 
 thread_local! {
@@ -30,7 +50,7 @@ thread_local! {
     static FORECAST_CONFIG: RefCell<ForecastConfig> = RefCell::new(ForecastConfig {
         upstream_url: Url::parse(OPEN_METEO_FORECAST_URL_DEFAULT).expect("valid default Open-Meteo URL"),
         upstream_timeout: OPEN_METEO_TIMEOUT_DEFAULT,
-        hourly: OPEN_METEO_HOURLY_DEFAULT.to_owned(),
+        current: vec![OPEN_METEO_CURRENT_DEFAULT.to_owned()],
     });
 }
 
@@ -117,50 +137,81 @@ fn fetch_forecasts(coordinates: &[Coordinates]) -> Response {
         return forecast_response(200, body, "HIT");
     }
 
-    // On any miss, fetch the full batch so Open-Meteo builds the response in request order.
-    let (status, body) = match fetch_upstream_forecast(coordinates) {
-        Ok(response) => response,
+    // On any miss, fetch the full batch with a shared set of location IDs.
+    let config = FORECAST_CONFIG.with(|config| config.borrow().clone());
+    let body = match fetch_upstream_forecast(coordinates, &config) {
+        Ok(body) => body,
         Err(response) => return response,
     };
 
-    if (200..300).contains(&status) {
-        // Parsing populates the cache. The client still gets the original upstream body.
-        let Some(forecasts) = parse_forecasts(&body) else {
-            return forecast_response(200, body, "MISS");
-        };
-        cache_forecasts(coordinates, &bucket_ids, forecasts);
-    }
-    let response_status = if (400..500).contains(&status) {
-        u32::from(status)
-    } else {
-        200
+    let Some(forecasts) = parse_forecasts(&body, &config.current, coordinates.len()) else {
+        tarantool::say_warn!("Open-Meteo returned an invalid forecast response");
+        return error_response(502, "Invalid Open-Meteo forecast response");
     };
-    forecast_response(response_status, body, "MISS")
+
+    let body = match forecasts.as_slice() {
+        [forecast] => serde_json::to_vec(forecast),
+        forecasts => serde_json::to_vec(forecasts),
+    };
+    let Ok(body) = body else {
+        return error_response(500, "Internal server error");
+    };
+    cache_forecasts(coordinates, &bucket_ids, forecasts);
+    forecast_response(200, body, "MISS")
 }
 
-fn parse_forecasts(body: &[u8]) -> Option<Vec<Forecast>> {
-    match serde_json::from_slice::<Value>(body).ok()? {
-        Value::Array(values) => values
-            .into_iter()
-            .map(|value| match value {
-                Value::Object(forecast) => Some(forecast),
-                _ => None,
-            })
-            .collect(),
-        Value::Object(forecast) => Some(vec![forecast]),
-        _ => None,
+fn parse_forecasts(
+    body: &[u8],
+    configured_current: &[String],
+    location_count: usize,
+) -> Option<Vec<Forecast>> {
+    let mut forecasts: Vec<Forecast> =
+        if body.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
+            serde_json::from_slice(body).ok()?
+        } else {
+            vec![serde_json::from_slice(body).ok()?]
+        };
+
+    if forecasts.len() != location_count {
+        return None;
     }
+    // Open-Meteo may omit the ID for location zero.
+    forecasts.sort_unstable_by_key(|forecast| forecast.location_id.unwrap_or(0));
+    for (position, forecast) in forecasts.iter_mut().enumerate() {
+        if forecast.location_id.unwrap_or(0) != position {
+            return None;
+        }
+        if position == 0 {
+            forecast.location_id = None;
+        }
+    }
+
+    let is_configured = |name: &str| configured_current.iter().any(|variable| variable == name);
+    for forecast in &mut forecasts {
+        let variables = &mut forecast.current.variables;
+        variables.retain(|name, _| is_configured(name));
+        if !variables
+            .values()
+            .all(|value| value.is_number() || value.is_null())
+        {
+            return None;
+        }
+        if let Some(units) = &mut forecast.current_units {
+            units.retain(|name, _| name == "time" || name == "interval" || is_configured(name));
+            if !units.values().all(Value::is_string) {
+                return None;
+            }
+        }
+    }
+    Some(forecasts)
 }
 
-fn fetch_upstream_forecast(coordinates: &[Coordinates]) -> Result<(u16, Vec<u8>), Response> {
-    let (mut url, timeout, hourly) = FORECAST_CONFIG.with(|config| {
-        let config = config.borrow();
-        (
-            config.upstream_url.clone(),
-            config.upstream_timeout,
-            config.hourly.clone(),
-        )
-    });
+fn fetch_upstream_forecast(
+    coordinates: &[Coordinates],
+    config: &ForecastConfig,
+) -> Result<Vec<u8>, Response> {
+    let mut url = config.upstream_url.clone();
+    let timeout = config.upstream_timeout;
     let latitudes = coordinates
         .iter()
         .map(|point| point.latitude.to_string())
@@ -174,7 +225,7 @@ fn fetch_upstream_forecast(coordinates: &[Coordinates]) -> Result<(u16, Vec<u8>)
     url.query_pairs_mut()
         .append_pair("latitude", &latitudes)
         .append_pair("longitude", &longitudes)
-        .append_pair("hourly", &hourly);
+        .append_pair("current", &config.current.join(","));
 
     let client = fibreq::ClientBuilder::new().build();
     let mut upstream = client
@@ -187,15 +238,19 @@ fn fetch_upstream_forecast(coordinates: &[Coordinates]) -> Result<(u16, Vec<u8>)
         .map_err(upstream_error)?;
 
     let status = upstream.status();
-    if status.is_server_error() {
+    if !status.is_success() {
         // Keep the upstream status and send a local error message without reading its body.
         let status = u16::from(status);
         tarantool::say_warn!("Open-Meteo returned HTTP {status}");
-        return Err(error_response(u32::from(status), "Open-Meteo request failed"));
+        let response_status = if (400..600).contains(&status) {
+            u32::from(status)
+        } else {
+            502
+        };
+        return Err(error_response(response_status, "Open-Meteo request failed"));
     }
 
-    let body = upstream.bytes().map_err(upstream_error)?;
-    Ok((u16::from(status), body))
+    upstream.bytes().map_err(upstream_error)
 }
 
 fn upstream_error(error: Box<fibreq::Error>) -> Response {
@@ -248,11 +303,10 @@ fn cache_forecasts(
     forecasts: Vec<Forecast>,
 ) {
     // Open-Meteo reports grid-cell centers in the body. Use request coordinates as cache keys.
-    // This relies on Open-Meteo returning the forecasts in request order.
     for ((&point, &bucket_id), mut forecast) in coordinates.iter().zip(bucket_ids).zip(forecasts) {
         if let Some(bucket_id) = bucket_id {
             // The location ID belongs to this batch, not the cached coordinate pair.
-            forecast.remove("location_id");
+            forecast.location_id = None;
             if let Ok(body) = serde_json::to_vec(&forecast) {
                 write_cache(bucket_id, point, &body);
             }
@@ -310,7 +364,7 @@ fn error_response(status: u32, message: &str) -> Response {
 struct ForecastSettings {
     upstream_url: Option<String>,
     upstream_timeout_seconds: Option<u64>,
-    hourly: Option<Vec<String>>,
+    current: Option<Vec<String>>,
 }
 
 impl ForecastSettings {
@@ -318,7 +372,7 @@ impl ForecastSettings {
         Ok(ForecastConfig {
             upstream_url: Self::parse_upstream_url(self.upstream_url.as_deref())?,
             upstream_timeout: Self::parse_upstream_timeout(self.upstream_timeout_seconds)?,
-            hourly: Self::parse_hourly(self.hourly)?,
+            current: Self::parse_current(self.current)?,
         })
     }
 
@@ -349,17 +403,24 @@ impl ForecastSettings {
         }
     }
 
-    fn parse_hourly(hourly: Option<Vec<String>>) -> tarantool::Result<String> {
-        let Some(variables) = hourly else {
-            return Ok(OPEN_METEO_HOURLY_DEFAULT.to_owned());
+    fn parse_current(current: Option<Vec<String>>) -> tarantool::Result<Vec<String>> {
+        let Some(variables) = current else {
+            return Ok(vec![OPEN_METEO_CURRENT_DEFAULT.to_owned()]);
         };
         if variables.is_empty() {
             return Err(BoxError::new(
                 TarantoolErrorCode::IllegalParams,
-                "forecast_router.hourly must be a non-empty list of variable names",
+                "forecast_router.current must be a non-empty list of variable names",
             )
             .into());
         }
-        Ok(variables.join(","))
+        if variables.iter().any(|variable| variable.contains(',')) {
+            return Err(BoxError::new(
+                TarantoolErrorCode::IllegalParams,
+                "forecast_router.current must contain one variable name per entry, without commas",
+            )
+            .into());
+        }
+        Ok(variables)
     }
 }
