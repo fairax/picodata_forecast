@@ -114,7 +114,7 @@ fn fetch_forecasts(coordinates: &[Coordinates]) -> Response {
         .map(|point| location_bucket_id(&format!("{},{}", point.latitude, point.longitude)))
         .collect();
     if let Some(body) = read_cached_forecasts(coordinates, &bucket_ids) {
-        return forecast_response(200, body);
+        return forecast_response(200, body, "HIT");
     }
 
     // On any miss, fetch the full batch so Open-Meteo builds the response in request order.
@@ -126,7 +126,7 @@ fn fetch_forecasts(coordinates: &[Coordinates]) -> Response {
     if (200..300).contains(&status) {
         // Parsing populates the cache. The client still gets the original upstream body.
         let Some(forecasts) = parse_forecasts(&body) else {
-            return forecast_response(200, body);
+            return forecast_response(200, body, "MISS");
         };
         cache_forecasts(coordinates, &bucket_ids, forecasts);
     }
@@ -135,7 +135,7 @@ fn fetch_forecasts(coordinates: &[Coordinates]) -> Response {
     } else {
         200
     };
-    forecast_response(response_status, body)
+    forecast_response(response_status, body, "MISS")
 }
 
 fn parse_forecasts(body: &[u8]) -> Option<Vec<Forecast>> {
@@ -289,10 +289,10 @@ fn write_cache(bucket_id: i64, coordinates: Coordinates, body: &[u8]) {
         );
 }
 
-fn forecast_response(status: u32, body: Vec<u8>) -> Response {
+fn forecast_response(status: u32, body: Vec<u8>, cache_status: &str) -> Response {
     Response {
         status,
-        headers: Default::default(),
+        headers: [("x-cache".into(), cache_status.into())].into(),
         body,
     }
 }
