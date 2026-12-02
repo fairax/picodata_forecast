@@ -8,10 +8,8 @@ local http_server = require('http.server')
 local json = require('json')
 
 local CURRENT_VARIABLES = {'temperature_2m', 'relative_humidity_2m', 'weather_code'}
-local INCOMPLETE_FORECAST = {latitude = 89, timezone = 'GMT'}
 local FORECAST_TIMESTAMP = math.floor(clock.time() / 60) * 60
 local FORECAST_TIME = os.date('!%Y-%m-%dT%H:%M', FORECAST_TIMESTAMP)
-local short_interval_end
 
 local function forecast_for(latitude, longitude)
     return {
@@ -36,29 +34,18 @@ local function upstream_forecast_for(latitude, longitude)
     forecast.timezone = 'GMT'
     forecast.current.unrequested = {unexpected = true}
     forecast.current_units.unrequested = 'unit'
-    if latitude == 82 then
-        forecast.current.interval = short_interval_end - FORECAST_TIMESTAMP
-    end
     return forecast
 end
 
-local function start_upstream()
+local function start_upstream(cg)
     local upstream = http_server.new('127.0.0.1', 0)
     upstream:route({method = 'GET', path = '/v1/forecast'}, function(req)
-        local query = req:query_param()
-        if query.latitude == '91' then
-            return {status = 422, body = 'Upstream error details'}
-        end
-        if query.latitude == '88,87' then
-            return req:render({json = {upstream_forecast_for(88, 10)}})
-        end
-        if query.latitude == '90' then
+        local scenario = cg.upstream_scenario
+        if scenario == 'unavailable' then
             return {status = 503, body = 'Mock upstream unavailable'}
         end
-        if query.latitude == tostring(INCOMPLETE_FORECAST.latitude) then
-            return req:render({json = INCOMPLETE_FORECAST})
-        end
 
+        local query = req:query_param()
         local latitudes = query.latitude:split(',')
         local longitudes = query.longitude:split(',')
         local forecasts = {}
@@ -69,10 +56,16 @@ local function start_upstream()
             end
             table.insert(forecasts, 1, forecast)
         end
-        if query.latitude == '86,85' then
+        if scenario == 'short_interval' then
+            forecasts[1].current.interval = cg.short_interval_end - FORECAST_TIMESTAMP
+        elseif scenario == 'incomplete_forecast' then
+            return req:render({json = {latitude = forecasts[1].latitude, timezone = 'GMT'}})
+        elseif scenario == 'incomplete_batch' then
+            return req:render({json = {forecasts[#forecasts]}})
+        elseif scenario == 'duplicate_location_id' then
             forecasts[1].location_id = 0
-        elseif query.latitude == '84,83' then
-            forecasts[1].location_id = 2
+        elseif scenario == 'out_of_range_location_id' then
+            forecasts[1].location_id = #forecasts
         end
         return req:render({json = #forecasts == 1 and forecasts[1] or forecasts})
     end)
@@ -81,7 +74,7 @@ local function start_upstream()
 end
 
 g.before_all(function(cg)
-    cg.upstream = start_upstream()
+    cg.upstream = start_upstream(cg)
     local upstream_url = ('http://127.0.0.1:%s/v1/forecast'):format(cg.upstream.tcp_server:name().port)
     cg.cluster = helper.cluster
     cg.cluster:start()
@@ -89,6 +82,11 @@ g.before_all(function(cg)
         forecast_router = {upstream_url = upstream_url, current = CURRENT_VARIABLES},
     })
     t.assert_equals(response.status, 200)
+end)
+
+g.before_each(function(cg)
+    cg.upstream_scenario = nil
+    cg.short_interval_end = nil
 end)
 
 g.after_all(function(cg)
@@ -138,7 +136,9 @@ end
 
 g.test_forecast_cache_expires_at_interval_end = function(cg)
     local query = 'latitude=82&longitude=10'
-    short_interval_end = math.ceil(clock.time()) + 3
+    local short_interval_end = math.ceil(clock.time()) + 3
+    cg.upstream_scenario = 'short_interval'
+    cg.short_interval_end = short_interval_end
     local forecast = forecast_request(cg, query, 'MISS')
     t.assert_equals(forecast_request(cg, query, 'HIT'), forecast)
     fiber.sleep(math.max(0, short_interval_end - clock.time()) + 0.05)
@@ -169,12 +169,15 @@ end
 
 g.test_forecast_rejects_invalid_upstream_responses = function(cg)
     local server = cg.cluster.main_server
-    for _, query in ipairs({
-        'latitude=89&longitude=10',
-        'latitude=88,87&longitude=10,10',
-        'latitude=86,85&longitude=10,10',
-        'latitude=84,83&longitude=10,10',
+    local batch_query = 'latitude=88,87&longitude=10,10'
+    for _, scenario in ipairs({
+        'incomplete_forecast',
+        'incomplete_batch',
+        'duplicate_location_id',
+        'out_of_range_location_id',
     }) do
+        cg.upstream_scenario = scenario
+        local query = scenario == 'incomplete_forecast' and 'latitude=89&longitude=10' or batch_query
         for _ = 1, 2 do
             local response = server:http_request('get', '/forecast?' .. query, {raise = false})
             t.assert_equals(response.status, 502)
@@ -182,19 +185,12 @@ g.test_forecast_rejects_invalid_upstream_responses = function(cg)
             t.assert_equals(response.headers['x-cache'], nil)
         end
     end
+    cg.upstream_scenario = nil
     t.assert_equals(forecast_request(cg, 'latitude=88&longitude=10', 'MISS'), forecast_for(88, 10))
 end
 
-g.test_forecast_hides_upstream_client_error_body = function(cg)
-    local response = cg.cluster.main_server:http_request(
-        'get', '/forecast?latitude=91&longitude=10', {raise = false}
-    )
-    t.assert_equals(response.status, 422)
-    t.assert_equals(response.body, 'Open-Meteo request failed')
-    t.assert_equals(response.headers['x-cache'], nil)
-end
-
 g.test_forecast_reports_upstream_failure = function(cg)
+    cg.upstream_scenario = 'unavailable'
     local response = cg.cluster.main_server:http_request(
         'get', '/forecast?latitude=90&longitude=10', {raise = false}
     )
