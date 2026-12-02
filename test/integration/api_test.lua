@@ -3,7 +3,6 @@ local g = t.group('integration_api')
 
 local helper = require('test.helper')
 local clock = require('clock')
-local fiber = require('fiber')
 local http_server = require('http.server')
 local json = require('json')
 
@@ -43,6 +42,10 @@ local function start_upstream(cg)
         local scenario = cg.upstream_scenario
         if scenario == 'unavailable' then
             return {status = 503, body = 'Mock upstream unavailable'}
+        elseif scenario == 'invalid_coordinates' then
+            local response = req:render({json = {error = true, reason = 'Latitude out of range'}})
+            response.status = 400
+            return response
         end
 
         local query = req:query_param()
@@ -102,8 +105,19 @@ end)
 local function forecast_request(cg, query, expected_cache_status)
     local response = cg.cluster.main_server:http_request('get', '/forecast?' .. query)
     t.assert_equals(response.status, 200)
+    t.assert_equals(response.headers['content-type'], 'application/json')
     t.assert_equals(response.headers['x-cache'], expected_cache_status)
     return json.decode(response.body)
+end
+
+local function eval_on_bucket_master(cluster, latitude, longitude, code)
+    return cluster.main_server:exec(function(latitude, longitude, code)
+        local router = require('vshard').router
+        local bucket_id = router.bucket_id_strcrc32(('%s,%s'):format(latitude, longitude))
+        local replicaset = assert(router.route(bucket_id))
+        local master = assert(replicaset.master)
+        return master.conn:eval(code, {latitude, longitude})
+    end, {latitude, longitude, code})
 end
 
 g.test_metrics = function(cg)
@@ -136,13 +150,22 @@ end
 
 g.test_forecast_cache_expires_at_interval_end = function(cg)
     local query = 'latitude=82&longitude=10'
-    local short_interval_end = math.ceil(clock.time()) + 3
+    local short_interval_end = math.ceil(clock.time()) + 60
     cg.upstream_scenario = 'short_interval'
     cg.short_interval_end = short_interval_end
     local forecast = forecast_request(cg, query, 'MISS')
     t.assert_equals(forecast_request(cg, query, 'HIT'), forecast)
-    fiber.sleep(math.max(0, short_interval_end - clock.time()) + 0.05)
+    local original_expires_at = eval_on_bucket_master(cg.cluster, 82, 10, [[
+        local latitude, longitude = ...
+        local space = box.space.forecast_cache
+        local key = {latitude, longitude}
+        local entry = assert(space:get(key))
+        space:update(key, {{'=', 'expires_at', require('clock').time() - 1}})
+        return entry.expires_at
+    ]])
+    t.assert_equals(original_expires_at, short_interval_end)
     t.assert_equals(forecast_request(cg, query, 'MISS'), forecast)
+    t.assert_equals(forecast_request(cg, query, 'HIT'), forecast)
 end
 
 g.test_forecast_rejects_comma_separated_current_config_entries = function(cg)
@@ -187,6 +210,17 @@ g.test_forecast_rejects_invalid_upstream_responses = function(cg)
     end
     cg.upstream_scenario = nil
     t.assert_equals(forecast_request(cg, 'latitude=88&longitude=10', 'MISS'), forecast_for(88, 10))
+end
+
+g.test_forecast_returns_upstream_client_error = function(cg)
+    cg.upstream_scenario = 'invalid_coordinates'
+    local response = cg.cluster.main_server:http_request(
+        'get', '/forecast?latitude=91&longitude=10', {raise = false}
+    )
+    t.assert_equals(response.status, 400)
+    t.assert_equals(response.headers['content-type'], 'application/json; charset=utf-8')
+    t.assert_equals(json.decode(response.body), {error = true, reason = 'Latitude out of range'})
+    t.assert_equals(response.headers['x-cache'], nil)
 end
 
 g.test_forecast_reports_upstream_failure = function(cg)

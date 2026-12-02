@@ -20,18 +20,18 @@ const OPEN_METEO_TIMEOUT_DEFAULT: Duration = Duration::from_secs(10);
 const OPEN_METEO_CURRENT_DEFAULT: &str = "temperature_2m";
 
 #[derive(Deserialize, Serialize)]
-struct Forecast {
+struct LocationResponse {
     latitude: f64,
     longitude: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     location_id: Option<usize>,
-    current: CurrentForecast,
+    current: CurrentWeather,
     #[serde(skip_serializing_if = "Option::is_none")]
     current_units: Option<BTreeMap<String, Value>>,
 }
 
 #[derive(Deserialize, Serialize)]
-struct CurrentForecast {
+struct CurrentWeather {
     time: String,
     interval: u32,
     #[serde(skip)]
@@ -167,20 +167,20 @@ fn parse_forecasts(
     body: &[u8],
     configured_current: &[String],
     location_count: usize,
-) -> Option<Vec<Forecast>> {
-    let mut forecasts: Vec<Forecast> =
+) -> Option<Vec<LocationResponse>> {
+    let mut location_responses: Vec<LocationResponse> =
         if body.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
             serde_json::from_slice(body).ok()?
         } else {
             vec![serde_json::from_slice(body).ok()?]
         };
 
-    if forecasts.len() != location_count {
+    if location_responses.len() != location_count {
         return None;
     }
     // Open-Meteo may omit the ID for location zero.
-    forecasts.sort_unstable_by_key(|forecast| forecast.location_id.unwrap_or(0));
-    for (position, forecast) in forecasts.iter_mut().enumerate() {
+    location_responses.sort_unstable_by_key(|forecast| forecast.location_id.unwrap_or(0));
+    for (position, forecast) in location_responses.iter_mut().enumerate() {
         if forecast.location_id.unwrap_or(0) != position {
             return None;
         }
@@ -190,7 +190,7 @@ fn parse_forecasts(
     }
 
     let is_configured = |name: &str| configured_current.iter().any(|variable| variable == name);
-    for forecast in &mut forecasts {
+    for forecast in &mut location_responses {
         let current = &mut forecast.current;
         if current.interval == 0 {
             return None;
@@ -213,7 +213,7 @@ fn parse_forecasts(
             }
         }
     }
-    Some(forecasts)
+    Some(location_responses)
 }
 
 fn fetch_upstream_forecast(
@@ -249,11 +249,22 @@ fn fetch_upstream_forecast(
         .map_err(upstream_error)?;
 
     let status = upstream.status();
+    if status.is_client_error() {
+        let body = upstream.bytes().map_err(upstream_error)?;
+        return Err(Response {
+            status: u32::from(u16::from(status)),
+            headers: [(
+                "content-type".into(),
+                "application/json; charset=utf-8".into(),
+            )]
+            .into(),
+            body,
+        });
+    }
     if !status.is_success() {
-        // Keep the upstream status and send a local error message without reading its body.
         let status = u16::from(status);
         tarantool::say_warn!("Open-Meteo returned HTTP {status}");
-        let response_status = if (400..600).contains(&status) {
+        let response_status = if (500..600).contains(&status) {
             u32::from(status)
         } else {
             502
@@ -311,7 +322,7 @@ fn read_cached_forecasts(
 fn cache_forecasts(
     coordinates: &[Coordinates],
     bucket_ids: &[Option<i64>],
-    forecasts: Vec<Forecast>,
+    forecasts: Vec<LocationResponse>,
 ) {
     // Open-Meteo reports grid-cell centers in the body. Use request coordinates as cache keys.
     for ((&point, &bucket_id), mut forecast) in coordinates.iter().zip(bucket_ids).zip(forecasts) {
@@ -357,7 +368,11 @@ fn write_cache(bucket_id: i64, coordinates: Coordinates, body: &[u8], interval_e
 fn forecast_response(status: u32, body: Vec<u8>, cache_status: &str) -> Response {
     Response {
         status,
-        headers: [("x-cache".into(), cache_status.into())].into(),
+        headers: [
+            ("content-type".into(), "application/json".into()),
+            ("x-cache".into(), cache_status.into()),
+        ]
+        .into(),
         body,
     }
 }
