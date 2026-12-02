@@ -14,7 +14,7 @@ const CACHE_SPACE: &str = "forecast_cache";
 pub const CACHE_GET_ROUTE: &str = "/forecast/cache/get";
 pub const CACHE_PUT_ROUTE: &str = "/forecast/cache/put";
 
-const CACHE_TTL_SECONDS_DEFAULT: f64 = 60.0;
+const CACHE_TTL_SECONDS_DEFAULT: f64 = 600.0;
 const MAX_CACHE_ENTRIES_PER_SHARD_DEFAULT: usize = 10_000;
 
 #[derive(Clone, Copy)]
@@ -69,8 +69,8 @@ fn init_cache_rpc() -> Server {
         |_: &mut Context, request: rpc::Request| {
             request
                 .parse()
-                .and_then(|(coordinates, bucket_id, body)| {
-                    put_cache_entry(coordinates, bucket_id, body)
+                .and_then(|(coordinates, bucket_id, body, interval_end)| {
+                    put_cache_entry(coordinates, bucket_id, body, interval_end)
                 })
                 .inspect_err(|error| tarantool::say_error!("Forecast cache write failed: {error}"))
         },
@@ -192,10 +192,14 @@ fn put_cache_entry(
     coordinates: Coordinates,
     bucket_id: u64,
     body: ByteBuf,
+    interval_end: i64,
 ) -> tarantool::Result<bool> {
     let config = STORAGE_CONFIG.with(|current| *current.borrow());
     let now = clock::time();
-    let expires_at = now + config.cache_ttl_seconds;
+    let expires_at = (now + config.cache_ttl_seconds).min(interval_end as f64);
+    if expires_at <= now {
+        return Ok(false);
+    }
     let space = cache_space()?;
 
     let count = space.len()?;

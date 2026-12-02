@@ -1,4 +1,5 @@
 use super::storage::{Coordinates, CACHE_GET_ROUTE, CACHE_PUT_ROUTE};
+use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteBuf, Bytes};
 use serde_json::Value;
@@ -33,6 +34,8 @@ struct Forecast {
 struct CurrentForecast {
     time: String,
     interval: u32,
+    #[serde(skip)]
+    interval_end: i64,
     #[serde(flatten)]
     variables: BTreeMap<String, Value>,
 }
@@ -188,7 +191,14 @@ fn parse_forecasts(
 
     let is_configured = |name: &str| configured_current.iter().any(|variable| variable == name);
     for forecast in &mut forecasts {
-        let variables = &mut forecast.current.variables;
+        let current = &mut forecast.current;
+        if current.interval == 0 {
+            return None;
+        }
+        let time = NaiveDateTime::parse_from_str(&current.time, "%Y-%m-%dT%H:%M").ok()?;
+        current.interval_end = time.and_utc().timestamp() + i64::from(current.interval);
+
+        let variables = &mut current.variables;
         variables.retain(|name, _| is_configured(name));
         if !variables
             .values()
@@ -225,7 +235,8 @@ fn fetch_upstream_forecast(
     url.query_pairs_mut()
         .append_pair("latitude", &latitudes)
         .append_pair("longitude", &longitudes)
-        .append_pair("current", &config.current.join(","));
+        .append_pair("current", &config.current.join(","))
+        .append_pair("timezone", "GMT");
 
     let client = fibreq::ClientBuilder::new().build();
     let mut upstream = client
@@ -308,7 +319,7 @@ fn cache_forecasts(
             // The location ID belongs to this batch, not the cached coordinate pair.
             forecast.location_id = None;
             if let Ok(body) = serde_json::to_vec(&forecast) {
-                write_cache(bucket_id, point, &body);
+                write_cache(bucket_id, point, &body, forecast.current.interval_end);
             }
         }
     }
@@ -332,14 +343,14 @@ fn read_cache(bucket_id: i64, coordinates: Coordinates) -> Option<ByteBuf> {
     response.decode::<(Option<ByteBuf>,)>().ok()?.0
 }
 
-fn write_cache(bucket_id: i64, coordinates: Coordinates, body: &[u8]) {
+fn write_cache(bucket_id: i64, coordinates: Coordinates, body: &[u8], interval_end: i64) {
     let lua = tarantool::lua_state();
     let _ = client::Builder::new(&lua)
         .shard_endpoint(CACHE_PUT_ROUTE)
         .call(
             &mut Context::background(),
             bucket_id,
-            (coordinates, bucket_id, Bytes::new(body)),
+            (coordinates, bucket_id, Bytes::new(body), interval_end),
         );
 }
 

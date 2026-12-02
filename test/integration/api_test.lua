@@ -2,11 +2,16 @@ local t = require('luatest')
 local g = t.group('integration_api')
 
 local helper = require('test.helper')
+local clock = require('clock')
+local fiber = require('fiber')
 local http_server = require('http.server')
 local json = require('json')
 
 local CURRENT_VARIABLES = {'temperature_2m', 'relative_humidity_2m', 'weather_code'}
 local INCOMPLETE_FORECAST = {latitude = 89, timezone = 'GMT'}
+local FORECAST_TIMESTAMP = math.floor(clock.time() / 60) * 60
+local FORECAST_TIME = os.date('!%Y-%m-%dT%H:%M', FORECAST_TIMESTAMP)
+local short_interval_end
 
 local function forecast_for(latitude, longitude)
     return {
@@ -17,7 +22,7 @@ local function forecast_for(latitude, longitude)
             temperature_2m = '°C', relative_humidity_2m = '%', weather_code = 'wmo code',
         },
         current = {
-            time = '2024-01-01T00:00',
+            time = FORECAST_TIME,
             interval = 900,
             temperature_2m = latitude,
             relative_humidity_2m = 50,
@@ -31,6 +36,9 @@ local function upstream_forecast_for(latitude, longitude)
     forecast.timezone = 'GMT'
     forecast.current.unrequested = {unexpected = true}
     forecast.current_units.unrequested = 'unit'
+    if latitude == 82 then
+        forecast.current.interval = short_interval_end - FORECAST_TIMESTAMP
+    end
     return forecast
 end
 
@@ -126,6 +134,15 @@ g.test_forecast_caches_batch_in_request_order = function(cg)
     t.assert_equals(forecast_request(cg, query, 'MISS'), expected)
     t.assert_equals(forecast_request(cg, query, 'HIT'), expected)
     t.assert_equals(forecast_request(cg, 'latitude=3&longitude=30', 'HIT'), forecast_for(3, 30))
+end
+
+g.test_forecast_cache_expires_at_interval_end = function(cg)
+    local query = 'latitude=82&longitude=10'
+    short_interval_end = math.ceil(clock.time()) + 3
+    local forecast = forecast_request(cg, query, 'MISS')
+    t.assert_equals(forecast_request(cg, query, 'HIT'), forecast)
+    fiber.sleep(math.max(0, short_interval_end - clock.time()) + 0.05)
+    t.assert_equals(forecast_request(cg, query, 'MISS'), forecast)
 end
 
 g.test_forecast_rejects_comma_separated_current_config_entries = function(cg)

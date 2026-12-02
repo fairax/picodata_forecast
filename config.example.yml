@@ -5,5 +5,5 @@ forecast_router:
     - temperature_2m
 
 forecast_storage:
-  cache_ttl_seconds: 60
+  cache_ttl_seconds: 600
   max_cache_entries_per_shard: 10000
