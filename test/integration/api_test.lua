@@ -263,12 +263,14 @@ g.test_forecast_cache_expires_at_interval_end = function(cg)
     cg.upstream_scenario = 'short_interval'
     cg.short_interval_end = short_interval_end
     local forecast = forecast_request(cg, query, 'MISS')
-    t.assert_equals(forecast_request(cg, query, 'HIT'), forecast)
     local key = {82, 10}
     local space = storage_master_connection(cg.cluster, key).space.forecast_cache
     local entry = assert(space:get(key))
     t.assert_equals(entry.expires_at, short_interval_end)
-    t.assert(space:update(key, {{'=', 'expires_at', clock.time() - 1}}))
+    -- Before the first hit, last_access is the insertion time.
+    local inserted_at = entry.last_access
+    t.assert_equals(forecast_request(cg, query, 'HIT'), forecast)
+    t.assert(space:update(key, {{'=', 'expires_at', inserted_at}}))
     t.assert_equals(forecast_request(cg, query, 'MISS'), forecast)
     t.assert_equals(forecast_request(cg, query, 'HIT'), forecast)
 end
