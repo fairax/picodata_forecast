@@ -110,14 +110,31 @@ local function forecast_request(cg, query, expected_cache_status)
     return json.decode(response.body)
 end
 
-local function eval_on_bucket_master(cluster, latitude, longitude, code)
-    return cluster.main_server:exec(function(latitude, longitude, code)
+local function bucket_ids_for_keys(cluster, keys)
+    return cluster.main_server:exec(function(keys)
         local router = require('vshard').router
-        local bucket_id = router.bucket_id_strcrc32(('%s,%s'):format(latitude, longitude))
+        local bucket_ids = {}
+        for i, key in ipairs(keys) do
+            bucket_ids[i] = router.bucket_id_strcrc32(('%s,%s'):format(key[1], key[2]))
+        end
+        return bucket_ids
+    end, {keys})
+end
+
+local function storage_master_connection(cluster, key)
+    local master_uuid = cluster.main_server:exec(function(cache_key)
+        local router = require('vshard').router
+        local bucket_id = router.bucket_id_strcrc32(cache_key)
         local replicaset = assert(router.route(bucket_id))
-        local master = assert(replicaset.master)
-        return master.conn:eval(code, {latitude, longitude})
-    end, {latitude, longitude, code})
+        return assert(replicaset.master).uuid
+    end, {('%s,%s'):format(key[1], key[2])})
+
+    for _, server in ipairs(cluster.servers) do
+        if server.instance_uuid == master_uuid then
+            return assert(server.net_box)
+        end
+    end
+    error('Bucket master is missing from the test cluster')
 end
 
 g.test_metrics = function(cg)
@@ -148,6 +165,36 @@ g.test_forecast_caches_batch_in_request_order = function(cg)
     t.assert_equals(forecast_request(cg, 'latitude=3&longitude=30', 'HIT'), forecast_for(3, 30))
 end
 
+g.before_test('test_forecast_evicts_when_cache_is_full', function(cg)
+    cg.config_before_eviction_test = cg.cluster:download_config()
+    local config = table.copy(cg.config_before_eviction_test)
+    config.forecast_storage = {max_cache_entries_per_shard = 1}
+    t.assert_equals(cg.cluster:upload_config(config).status, 200)
+
+    local bucket_ids = bucket_ids_for_keys(cg.cluster, {{6, 10}, {7, 10}})
+    t.assert_equals(bucket_ids[1], bucket_ids[2])
+    storage_master_connection(cg.cluster, {6, 10}):eval([[
+        box.space.forecast_cache:truncate()
+    ]])
+end)
+
+g.after_test('test_forecast_evicts_when_cache_is_full', function(cg)
+    if cg.config_before_eviction_test ~= nil then
+        t.assert_equals(cg.cluster:upload_config(cg.config_before_eviction_test).status, 200)
+        cg.config_before_eviction_test = nil
+    end
+end)
+
+g.test_forecast_evicts_when_cache_is_full = function(cg)
+    t.assert_equals(forecast_request(cg, 'latitude=6&longitude=10', 'MISS'), forecast_for(6, 10))
+    local space = storage_master_connection(cg.cluster, {6, 10}).space.forecast_cache
+    t.assert(space:get({6, 10}))
+    t.assert_equals(forecast_request(cg, 'latitude=7&longitude=10', 'MISS'), forecast_for(7, 10))
+
+    t.assert_equals(space:get({6, 10}), nil)
+    t.assert(space:get({7, 10}))
+end
+
 g.test_forecast_cache_expires_at_interval_end = function(cg)
     local query = 'latitude=82&longitude=10'
     local short_interval_end = math.ceil(clock.time()) + 60
@@ -155,15 +202,11 @@ g.test_forecast_cache_expires_at_interval_end = function(cg)
     cg.short_interval_end = short_interval_end
     local forecast = forecast_request(cg, query, 'MISS')
     t.assert_equals(forecast_request(cg, query, 'HIT'), forecast)
-    local original_expires_at = eval_on_bucket_master(cg.cluster, 82, 10, [[
-        local latitude, longitude = ...
-        local space = box.space.forecast_cache
-        local key = {latitude, longitude}
-        local entry = assert(space:get(key))
-        space:update(key, {{'=', 'expires_at', require('clock').time() - 1}})
-        return entry.expires_at
-    ]])
-    t.assert_equals(original_expires_at, short_interval_end)
+    local key = {82, 10}
+    local space = storage_master_connection(cg.cluster, key).space.forecast_cache
+    local entry = assert(space:get(key))
+    t.assert_equals(entry.expires_at, short_interval_end)
+    t.assert(space:update(key, {{'=', 'expires_at', clock.time() - 1}}))
     t.assert_equals(forecast_request(cg, query, 'MISS'), forecast)
     t.assert_equals(forecast_request(cg, query, 'HIT'), forecast)
 end
