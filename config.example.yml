@@ -1,0 +1,9 @@
+forecast_router:
+  upstream_url: https://127.0.0.1:8443/v1/forecast
+  upstream_timeout_seconds: 10
+  current:
+    - temperature_2m
+
+forecast_storage:
+  cache_ttl_seconds: 600
+  max_cache_entries_per_shard: 10000
