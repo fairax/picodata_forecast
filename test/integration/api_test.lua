@@ -144,12 +144,72 @@ g.test_metrics = function(cg)
     t.assert_equals(response.reason, "Ok")
 end
 
+do
+    local seeded_forecast = forecast_for(5, 10)
+    -- The upstream mock uses latitude as the temperature, so use a distinct cached value.
+    seeded_forecast.current.temperature_2m = 42
+
+    g.before_test('test_forecast_reads_seeded_cache_entry', function(cg)
+        local key = {seeded_forecast.latitude, seeded_forecast.longitude}
+        local bucket_id = bucket_ids_for_keys(cg.cluster, {key})[1]
+        local storage = storage_master_connection(cg.cluster, key)
+        storage:eval([[
+            local key, bucket_id, body = ...
+            local now = require('clock').time()
+            -- Encode the JSON as MessagePack bin16 for the varbinary body field.
+            local header = string.char(0xc5, math.floor(#body / 256), #body % 256)
+            local binary = require('msgpack').object_from_raw(header .. body)
+            box.space.forecast_cache:replace({key[1], key[2], bucket_id, binary, now + 60, now})
+        ]], {key, bucket_id, json.encode(seeded_forecast)})
+    end)
+
+    g.test_forecast_reads_seeded_cache_entry = function(cg)
+        local query = ('latitude=%d&longitude=%d'):format(seeded_forecast.latitude, seeded_forecast.longitude)
+        t.assert_equals(forecast_request(cg, query, 'HIT'), seeded_forecast)
+    end
+end
+
 g.test_forecast_caches_single_location = function(cg)
     local query = 'latitude=1&longitude=10'
     local expected = forecast_for(1, 10)
 
     t.assert_equals(forecast_request(cg, query, 'MISS'), expected)
     t.assert_equals(forecast_request(cg, query, 'HIT'), expected)
+end
+
+local function clear_forecast_cache(cluster)
+    for _, storage in ipairs(cluster:servers_by_role('app.roles.storage')) do
+        storage.net_box:eval([[
+            if box.info.ro then
+                return
+            end
+            box.space.forecast_cache:truncate()
+        ]])
+    end
+end
+
+g.test_forecast_writes_to_owning_shard = function(cg)
+    clear_forecast_cache(cg.cluster)
+    local key = {12, 10}
+    local query = ('latitude=%d&longitude=%d'):format(key[1], key[2])
+    local expected = forecast_for(key[1], key[2])
+    local owner = storage_master_connection(cg.cluster, key)
+    t.assert_equals(forecast_request(cg, query, 'MISS'), expected)
+    local master_count = 0
+    for _, storage in ipairs(cg.cluster:servers_by_role('app.roles.storage')) do
+        if not storage:exec(function() return box.info.ro end) then
+            master_count = master_count + 1
+            local connection = storage.net_box
+            local entries = connection.space.forecast_cache:select({}, {limit = 2})
+            if connection == owner then
+                t.assert_equals(#entries, 1)
+                t.assert_equals({entries[1].latitude, entries[1].longitude}, key)
+            else
+                t.assert_equals(#entries, 0)
+            end
+        end
+    end
+    t.assert_equals(master_count, 2)
 end
 
 g.test_forecast_caches_batch_in_request_order = function(cg)
@@ -165,34 +225,36 @@ g.test_forecast_caches_batch_in_request_order = function(cg)
     t.assert_equals(forecast_request(cg, 'latitude=3&longitude=30', 'HIT'), forecast_for(3, 30))
 end
 
-g.before_test('test_forecast_evicts_when_cache_is_full', function(cg)
-    cg.config_before_eviction_test = cg.cluster:download_config()
-    local config = table.copy(cg.config_before_eviction_test)
-    config.forecast_storage = {max_cache_entries_per_shard = 1}
-    t.assert_equals(cg.cluster:upload_config(config).status, 200)
+do
+    local original_config
 
-    local bucket_ids = bucket_ids_for_keys(cg.cluster, {{6, 10}, {7, 10}})
-    t.assert_equals(bucket_ids[1], bucket_ids[2])
-    storage_master_connection(cg.cluster, {6, 10}):eval([[
-        box.space.forecast_cache:truncate()
-    ]])
-end)
+    g.before_test('test_forecast_evicts_when_cache_is_full', function(cg)
+        original_config = cg.cluster:download_config()
+        local config = table.copy(original_config)
+        config.forecast_storage = {max_cache_entries_per_shard = 1}
+        t.assert_equals(cg.cluster:upload_config(config).status, 200)
 
-g.after_test('test_forecast_evicts_when_cache_is_full', function(cg)
-    if cg.config_before_eviction_test ~= nil then
-        t.assert_equals(cg.cluster:upload_config(cg.config_before_eviction_test).status, 200)
-        cg.config_before_eviction_test = nil
+        local bucket_ids = bucket_ids_for_keys(cg.cluster, {{6, 10}, {7, 10}})
+        t.assert_equals(bucket_ids[1], bucket_ids[2])
+        clear_forecast_cache(cg.cluster)
+    end)
+
+    g.after_test('test_forecast_evicts_when_cache_is_full', function(cg)
+        if original_config ~= nil then
+            t.assert_equals(cg.cluster:upload_config(original_config).status, 200)
+            original_config = nil
+        end
+    end)
+
+    g.test_forecast_evicts_when_cache_is_full = function(cg)
+        t.assert_equals(forecast_request(cg, 'latitude=6&longitude=10', 'MISS'), forecast_for(6, 10))
+        local space = storage_master_connection(cg.cluster, {6, 10}).space.forecast_cache
+        t.assert(space:get({6, 10}))
+        t.assert_equals(forecast_request(cg, 'latitude=7&longitude=10', 'MISS'), forecast_for(7, 10))
+
+        t.assert_equals(space:get({6, 10}), nil)
+        t.assert(space:get({7, 10}))
     end
-end)
-
-g.test_forecast_evicts_when_cache_is_full = function(cg)
-    t.assert_equals(forecast_request(cg, 'latitude=6&longitude=10', 'MISS'), forecast_for(6, 10))
-    local space = storage_master_connection(cg.cluster, {6, 10}).space.forecast_cache
-    t.assert(space:get({6, 10}))
-    t.assert_equals(forecast_request(cg, 'latitude=7&longitude=10', 'MISS'), forecast_for(7, 10))
-
-    t.assert_equals(space:get({6, 10}), nil)
-    t.assert(space:get({7, 10}))
 end
 
 g.test_forecast_cache_expires_at_interval_end = function(cg)
@@ -264,6 +326,29 @@ g.test_forecast_returns_upstream_client_error = function(cg)
     t.assert_equals(response.headers['content-type'], 'application/json; charset=utf-8')
     t.assert_equals(json.decode(response.body), {error = true, reason = 'Latitude out of range'})
     t.assert_equals(response.headers['x-cache'], nil)
+end
+
+g.test_forecast_does_not_cache_upstream_client_error = function(cg)
+    clear_forecast_cache(cg.cluster)
+    cg.upstream_scenario = 'invalid_coordinates'
+    local response = cg.cluster.main_server:http_request(
+        'get', '/forecast?latitude=91&longitude=10', {raise = false}
+    )
+    t.assert_equals(response.status, 400)
+
+    local master_count = 0
+    for _, storage in ipairs(cg.cluster:servers_by_role('app.roles.storage')) do
+        local entry_count = storage:exec(function()
+            if not box.info.ro then
+                return box.space.forecast_cache:len()
+            end
+        end)
+        if entry_count ~= nil then
+            master_count = master_count + 1
+            t.assert_equals(entry_count, 0, storage.alias)
+        end
+    end
+    t.assert_equals(master_count, 2)
 end
 
 g.test_forecast_reports_upstream_failure = function(cg)
