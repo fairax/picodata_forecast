@@ -87,7 +87,19 @@ g.before_all(function(cg)
     t.assert_equals(response.status, 200)
 end)
 
+local function clear_forecast_cache(cluster)
+    for _, storage in ipairs(cluster:servers_by_role('app.roles.storage')) do
+        storage.net_box:eval([[
+            if box.info.ro then
+                return
+            end
+            box.space.forecast_cache:truncate()
+        ]])
+    end
+end
+
 g.before_each(function(cg)
+    clear_forecast_cache(cg.cluster)
     cg.upstream_scenario = nil
     cg.short_interval_end = nil
 end)
@@ -121,22 +133,6 @@ local function bucket_ids_for_keys(cluster, keys)
     end, {keys})
 end
 
-local function storage_master_connection(cluster, key)
-    local master_uuid = cluster.main_server:exec(function(cache_key)
-        local router = require('vshard').router
-        local bucket_id = router.bucket_id_strcrc32(cache_key)
-        local replicaset = assert(router.route(bucket_id))
-        return assert(replicaset.master).uuid
-    end, {('%s,%s'):format(key[1], key[2])})
-
-    for _, server in ipairs(cluster.servers) do
-        if server.instance_uuid == master_uuid then
-            return assert(server.net_box)
-        end
-    end
-    error('Bucket master is missing from the test cluster')
-end
-
 g.test_metrics = function(cg)
     local server = cg.cluster.main_server
     local response = server:http_request('get', '/metrics')
@@ -152,7 +148,7 @@ do
     g.before_test('test_forecast_reads_seeded_cache_entry', function(cg)
         local key = {seeded_forecast.latitude, seeded_forecast.longitude}
         local bucket_id = bucket_ids_for_keys(cg.cluster, {key})[1]
-        local storage = storage_master_connection(cg.cluster, key)
+        local storage = cg.cluster:server('storage-a-1').net_box
         storage:eval([[
             local key, bucket_id, body = ...
             local now = require('clock').time()
@@ -177,39 +173,17 @@ g.test_forecast_caches_single_location = function(cg)
     t.assert_equals(forecast_request(cg, query, 'HIT'), expected)
 end
 
-local function clear_forecast_cache(cluster)
-    for _, storage in ipairs(cluster:servers_by_role('app.roles.storage')) do
-        storage.net_box:eval([[
-            if box.info.ro then
-                return
-            end
-            box.space.forecast_cache:truncate()
-        ]])
-    end
-end
-
 g.test_forecast_writes_to_owning_shard = function(cg)
-    clear_forecast_cache(cg.cluster)
-    local key = {12, 10}
+    local owner = cg.cluster:server('storage-b-1').net_box
+    local non_owner = cg.cluster:server('storage-a-1').net_box
+    local key = {16, 10}
     local query = ('latitude=%d&longitude=%d'):format(key[1], key[2])
     local expected = forecast_for(key[1], key[2])
-    local owner = storage_master_connection(cg.cluster, key)
+
     t.assert_equals(forecast_request(cg, query, 'MISS'), expected)
-    local master_count = 0
-    for _, storage in ipairs(cg.cluster:servers_by_role('app.roles.storage')) do
-        if not storage:exec(function() return box.info.ro end) then
-            master_count = master_count + 1
-            local connection = storage.net_box
-            local entries = connection.space.forecast_cache:select({}, {limit = 2})
-            if connection == owner then
-                t.assert_equals(#entries, 1)
-                t.assert_equals({entries[1].latitude, entries[1].longitude}, key)
-            else
-                t.assert_equals(#entries, 0)
-            end
-        end
-    end
-    t.assert_equals(master_count, 2)
+    t.assert_equals(owner.space.forecast_cache.index.primary:count(), 1)
+    t.assert_equals(non_owner.space.forecast_cache.index.primary:count(), 0)
+    t.assert(owner.space.forecast_cache:get(key))
 end
 
 g.test_forecast_caches_batch_in_request_order = function(cg)
@@ -233,10 +207,6 @@ do
         local config = table.copy(original_config)
         config.forecast_storage = {max_cache_entries_per_shard = 1}
         t.assert_equals(cg.cluster:upload_config(config).status, 200)
-
-        local bucket_ids = bucket_ids_for_keys(cg.cluster, {{6, 10}, {7, 10}})
-        t.assert_equals(bucket_ids[1], bucket_ids[2])
-        clear_forecast_cache(cg.cluster)
     end)
 
     g.after_test('test_forecast_evicts_when_cache_is_full', function(cg)
@@ -247,13 +217,19 @@ do
     end)
 
     g.test_forecast_evicts_when_cache_is_full = function(cg)
-        t.assert_equals(forecast_request(cg, 'latitude=6&longitude=10', 'MISS'), forecast_for(6, 10))
-        local space = storage_master_connection(cg.cluster, {6, 10}).space.forecast_cache
-        t.assert(space:get({6, 10}))
-        t.assert_equals(forecast_request(cg, 'latitude=7&longitude=10', 'MISS'), forecast_for(7, 10))
+        local storage = cg.cluster:server('storage-a-1').net_box
+        local first, second = {14, 10}, {15, 10}
+        t.assert_equals(bucket_ids_for_keys(cg.cluster, {first, second}), {2, 2})
+        local first_query = ('latitude=%d&longitude=%d'):format(unpack(first))
+        local second_query = ('latitude=%d&longitude=%d'):format(unpack(second))
+        local space = storage.space.forecast_cache
 
-        t.assert_equals(space:get({6, 10}), nil)
-        t.assert(space:get({7, 10}))
+        t.assert_equals(forecast_request(cg, first_query, 'MISS'), forecast_for(unpack(first)))
+        t.assert(space:get(first))
+        t.assert_equals(forecast_request(cg, second_query, 'MISS'), forecast_for(unpack(second)))
+
+        t.assert_equals(space:get(first), nil)
+        t.assert(space:get(second))
     end
 end
 
@@ -264,7 +240,8 @@ g.test_forecast_cache_expires_at_interval_end = function(cg)
     cg.short_interval_end = short_interval_end
     local forecast = forecast_request(cg, query, 'MISS')
     local key = {82, 10}
-    local space = storage_master_connection(cg.cluster, key).space.forecast_cache
+    local storage = cg.cluster:server('storage-b-1').net_box
+    local space = storage.space.forecast_cache
     local entry = assert(space:get(key))
     t.assert_equals(entry.expires_at, short_interval_end)
     -- Before the first hit, last_access is the insertion time.
@@ -331,26 +308,16 @@ g.test_forecast_returns_upstream_client_error = function(cg)
 end
 
 g.test_forecast_does_not_cache_upstream_client_error = function(cg)
-    clear_forecast_cache(cg.cluster)
     cg.upstream_scenario = 'invalid_coordinates'
     local response = cg.cluster.main_server:http_request(
         'get', '/forecast?latitude=91&longitude=10', {raise = false}
     )
     t.assert_equals(response.status, 400)
 
-    local master_count = 0
-    for _, storage in ipairs(cg.cluster:servers_by_role('app.roles.storage')) do
-        local entry_count = storage:exec(function()
-            if not box.info.ro then
-                return box.space.forecast_cache:len()
-            end
-        end)
-        if entry_count ~= nil then
-            master_count = master_count + 1
-            t.assert_equals(entry_count, 0, storage.alias)
-        end
-    end
-    t.assert_equals(master_count, 2)
+    local storage_a = cg.cluster:server('storage-a-1').net_box
+    local storage_b = cg.cluster:server('storage-b-1').net_box
+    t.assert_equals(storage_a.space.forecast_cache.index.primary:count(), 0, 'storage-a-1')
+    t.assert_equals(storage_b.space.forecast_cache.index.primary:count(), 0, 'storage-b-1')
 end
 
 g.test_forecast_reports_upstream_failure = function(cg)

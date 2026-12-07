@@ -32,17 +32,25 @@ helper.cluster = cartridge_helpers.Cluster:new({
         },
         {
             alias = 'storage-a',
+            uuid = cartridge_helpers.uuid('b'),
             roles = {'vshard-storage', 'app.roles.storage'},
             vshard_group = 'default',
             weight = 1,
-            servers = 2,
+            servers = {
+                { instance_uuid = cartridge_helpers.uuid('b', 1) },
+                { instance_uuid = cartridge_helpers.uuid('b', 2) },
+            },
         },
         {
             alias = 'storage-b',
+            uuid = cartridge_helpers.uuid('c'),
             roles = {'vshard-storage', 'app.roles.storage'},
             vshard_group = 'default',
             weight = 1,
-            servers = 2,
+            servers = {
+                { instance_uuid = cartridge_helpers.uuid('c', 1) },
+                { instance_uuid = cartridge_helpers.uuid('c', 2) },
+            },
         },
     }
 })
