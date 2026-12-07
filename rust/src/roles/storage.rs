@@ -1,4 +1,5 @@
-use serde::de::IgnoredAny;
+use serde::de::{self, IgnoredAny};
+use serde::{Deserialize, Deserializer};
 use serde_bytes::ByteBuf;
 use shors::transport::rpc::server::Server;
 use shors::transport::{rpc, Context};
@@ -17,9 +18,12 @@ pub const CACHE_PUT_ROUTE: &str = "/forecast/cache/put";
 const CACHE_TTL_SECONDS_DEFAULT: f64 = 600.0;
 const MAX_CACHE_ENTRIES_PER_SHARD_DEFAULT: usize = 10_000;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(default)]
 struct StorageConfig {
+    #[serde(deserialize_with = "StorageConfig::deserialize_cache_ttl_seconds")]
     cache_ttl_seconds: f64,
+    #[serde(deserialize_with = "StorageConfig::deserialize_max_cache_entries_per_shard")]
     max_cache_entries_per_shard: usize,
 }
 
@@ -27,6 +31,12 @@ const STORAGE_CONFIG_DEFAULT: StorageConfig = StorageConfig {
     cache_ttl_seconds: CACHE_TTL_SECONDS_DEFAULT,
     max_cache_entries_per_shard: MAX_CACHE_ENTRIES_PER_SHARD_DEFAULT,
 };
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        STORAGE_CONFIG_DEFAULT
+    }
+}
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Coordinates {
@@ -41,16 +51,14 @@ thread_local! {
 }
 
 #[tarantool::proc]
-fn storage_validate_config(settings: Option<StorageSettings>) -> tarantool::Result<Tuple> {
-    settings.unwrap_or_default().resolve()?;
+fn storage_validate_config(_config: Option<StorageConfig>) -> tarantool::Result<Tuple> {
     // Work around the pre-box.cfg() return-port crash by returning a Tuple.
     Tuple::new(&(true,))
 }
 
 #[tarantool::proc]
-fn storage_apply_config(settings: Option<StorageSettings>) -> tarantool::Result<bool> {
-    let config = settings.unwrap_or_default().resolve()?;
-    STORAGE_CONFIG.with(|current| current.replace(config));
+fn storage_apply_config(config: Option<StorageConfig>) -> tarantool::Result<bool> {
+    STORAGE_CONFIG.with(|current| current.replace(config.unwrap_or_default()));
     tarantool::say_info!("Forecast storage configuration loaded");
     Ok(true)
 }
@@ -243,38 +251,30 @@ fn oldest_cache_entry(space: &Space, index_name: &str) -> tarantool::Result<Opti
     index.min(&())?.map(|tuple| tuple.decode()).transpose()
 }
 
-#[derive(Default, serde::Deserialize)]
-#[serde(default)]
-struct StorageSettings {
-    cache_ttl_seconds: Option<f64>,
-    max_cache_entries_per_shard: Option<usize>,
-}
-
-impl StorageSettings {
-    fn resolve(self) -> tarantool::Result<StorageConfig> {
-        let cache_ttl_seconds = self.cache_ttl_seconds.unwrap_or(CACHE_TTL_SECONDS_DEFAULT);
-        if !cache_ttl_seconds.is_finite() || cache_ttl_seconds <= 0.0 {
-            return Err(BoxError::new(
-                TarantoolErrorCode::IllegalParams,
+impl StorageConfig {
+    fn deserialize_cache_ttl_seconds<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<f64, D::Error> {
+        let seconds =
+            Option::<f64>::deserialize(deserializer)?.unwrap_or(CACHE_TTL_SECONDS_DEFAULT);
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return Err(de::Error::custom(
                 "forecast_storage.cache_ttl_seconds must be a finite positive number",
-            )
-            .into());
+            ));
         }
+        Ok(seconds)
+    }
 
-        let max_cache_entries_per_shard = self
-            .max_cache_entries_per_shard
+    fn deserialize_max_cache_entries_per_shard<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<usize, D::Error> {
+        let max_entries = Option::<usize>::deserialize(deserializer)?
             .unwrap_or(MAX_CACHE_ENTRIES_PER_SHARD_DEFAULT);
-        if max_cache_entries_per_shard == 0 {
-            return Err(BoxError::new(
-                TarantoolErrorCode::IllegalParams,
+        if max_entries == 0 {
+            return Err(de::Error::custom(
                 "forecast_storage.max_cache_entries_per_shard must be a positive integer",
-            )
-            .into());
+            ));
         }
-
-        Ok(StorageConfig {
-            cache_ttl_seconds,
-            max_cache_entries_per_shard,
-        })
+        Ok(max_entries)
     }
 }

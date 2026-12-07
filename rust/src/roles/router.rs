@@ -1,6 +1,6 @@
 use super::storage::{Coordinates, CACHE_GET_ROUTE, CACHE_PUT_ROUTE};
 use chrono::NaiveDateTime;
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_bytes::{ByteBuf, Bytes};
 use serde_json::Value;
 use shors::transport::http::{route::Builder, server::Server, Request, Response};
@@ -10,7 +10,6 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::time::Duration;
-use tarantool::error::{BoxError, TarantoolErrorCode};
 use tarantool::tlua::{AsLua, StaticLua};
 use tarantool::tuple::Tuple;
 use url::Url;
@@ -40,34 +39,45 @@ struct CurrentWeather {
     variables: BTreeMap<String, Value>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
+#[serde(default)]
 struct ForecastConfig {
+    #[serde(deserialize_with = "ForecastConfig::deserialize_upstream_url")]
     upstream_url: Url,
+    #[serde(
+        rename = "upstream_timeout_seconds",
+        deserialize_with = "ForecastConfig::deserialize_upstream_timeout"
+    )]
     upstream_timeout: Duration,
+    #[serde(deserialize_with = "ForecastConfig::deserialize_current")]
     current: Vec<String>,
+}
+
+impl Default for ForecastConfig {
+    fn default() -> Self {
+        Self {
+            upstream_url: Self::default_upstream_url(),
+            upstream_timeout: OPEN_METEO_TIMEOUT_DEFAULT,
+            current: Self::default_current(),
+        }
+    }
 }
 
 thread_local! {
     // Holding a config borrow across a yield can cause overlapping conflicting
     // borrows if another fiber applies configuration.
-    static FORECAST_CONFIG: RefCell<ForecastConfig> = RefCell::new(ForecastConfig {
-        upstream_url: Url::parse(OPEN_METEO_FORECAST_URL_DEFAULT).expect("valid default Open-Meteo URL"),
-        upstream_timeout: OPEN_METEO_TIMEOUT_DEFAULT,
-        current: vec![OPEN_METEO_CURRENT_DEFAULT.to_owned()],
-    });
+    static FORECAST_CONFIG: RefCell<ForecastConfig> = RefCell::new(ForecastConfig::default());
 }
 
 #[tarantool::proc]
-fn router_validate_config(settings: Option<ForecastSettings>) -> tarantool::Result<Tuple> {
-    settings.unwrap_or_default().resolve()?;
+fn router_validate_config(_config: Option<ForecastConfig>) -> tarantool::Result<Tuple> {
     // Work around the pre-box.cfg() return-port crash by returning a Tuple.
     Tuple::new(&(true,))
 }
 
 #[tarantool::proc]
-fn router_apply_config(settings: Option<ForecastSettings>) -> tarantool::Result<bool> {
-    let config = settings.unwrap_or_default().resolve()?;
-    FORECAST_CONFIG.with(|current| current.replace(config));
+fn router_apply_config(config: Option<ForecastConfig>) -> tarantool::Result<bool> {
+    FORECAST_CONFIG.with(|current| current.replace(config.unwrap_or_default()));
     tarantool::say_info!("Forecast router configuration loaded");
     Ok(true)
 }
@@ -385,67 +395,60 @@ fn error_response(status: u32, message: &str) -> Response {
     }
 }
 
-#[derive(Default, serde::Deserialize)]
-#[serde(default)]
-struct ForecastSettings {
-    upstream_url: Option<String>,
-    upstream_timeout_seconds: Option<u64>,
-    current: Option<Vec<String>>,
-}
-
-impl ForecastSettings {
-    fn resolve(self) -> tarantool::Result<ForecastConfig> {
-        Ok(ForecastConfig {
-            upstream_url: Self::parse_upstream_url(self.upstream_url.as_deref())?,
-            upstream_timeout: Self::parse_upstream_timeout(self.upstream_timeout_seconds)?,
-            current: Self::parse_current(self.current)?,
-        })
+impl ForecastConfig {
+    fn default_upstream_url() -> Url {
+        Url::parse(OPEN_METEO_FORECAST_URL_DEFAULT).expect("valid default Open-Meteo URL")
     }
 
-    fn parse_upstream_url(upstream_url: Option<&str>) -> tarantool::Result<Url> {
-        Url::parse(upstream_url.unwrap_or(OPEN_METEO_FORECAST_URL_DEFAULT))
+    fn default_current() -> Vec<String> {
+        vec![OPEN_METEO_CURRENT_DEFAULT.to_owned()]
+    }
+
+    fn deserialize_upstream_url<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Url, D::Error> {
+        let Some(upstream_url) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(Self::default_upstream_url());
+        };
+        Url::parse(&upstream_url)
             .ok()
             .filter(|url| {
                 matches!(url.scheme(), "http" | "https") && url.has_host() && url.query().is_none()
             })
             .ok_or_else(|| {
-                BoxError::new(
-                    TarantoolErrorCode::IllegalParams,
+                de::Error::custom(
                     "forecast_router.upstream_url must be an HTTP(S) URL with a host and no query string",
                 )
-                .into()
             })
     }
 
-    fn parse_upstream_timeout(timeout_seconds: Option<u64>) -> tarantool::Result<Duration> {
-        match timeout_seconds {
+    fn deserialize_upstream_timeout<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Duration, D::Error> {
+        match Option::<u64>::deserialize(deserializer)? {
             None => Ok(OPEN_METEO_TIMEOUT_DEFAULT),
             Some(seconds) if seconds > 0 => Ok(Duration::from_secs(seconds)),
-            Some(_) => Err(BoxError::new(
-                TarantoolErrorCode::IllegalParams,
+            Some(_) => Err(de::Error::custom(
                 "forecast_router.upstream_timeout_seconds must be a positive integer",
-            )
-            .into()),
+            )),
         }
     }
 
-    fn parse_current(current: Option<Vec<String>>) -> tarantool::Result<Vec<String>> {
-        let Some(variables) = current else {
-            return Ok(vec![OPEN_METEO_CURRENT_DEFAULT.to_owned()]);
+    fn deserialize_current<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<String>, D::Error> {
+        let Some(variables) = Option::<Vec<String>>::deserialize(deserializer)? else {
+            return Ok(Self::default_current());
         };
         if variables.is_empty() {
-            return Err(BoxError::new(
-                TarantoolErrorCode::IllegalParams,
+            return Err(de::Error::custom(
                 "forecast_router.current must be a non-empty list of variable names",
-            )
-            .into());
+            ));
         }
         if variables.iter().any(|variable| variable.contains(',')) {
-            return Err(BoxError::new(
-                TarantoolErrorCode::IllegalParams,
+            return Err(de::Error::custom(
                 "forecast_router.current must contain one variable name per entry, without commas",
-            )
-            .into());
+            ));
         }
         Ok(variables)
     }
