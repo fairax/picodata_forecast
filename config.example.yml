@@ -1,0 +1,11 @@
+forecast_router:
+  # Budget for one shard call. Allow for connect, TLS, request, body read, and RPC overhead.
+  rpc_timeout_seconds: 35
+
+forecast_storage:
+  upstream_url: https://127.0.0.1:8443/v1/forecast
+  upstream_timeout_seconds: 10
+  current:
+    - temperature_2m
+  cache_ttl_seconds: 600
+  max_cache_entries_per_shard: 10000
