@@ -1,40 +1,57 @@
-use serde::de::{self, IgnoredAny};
-use serde::{Deserialize, Deserializer};
+use super::upstream::{self, ForecastError, LocationResponse};
+use serde::de;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_bytes::ByteBuf;
 use shors::transport::rpc::server::Server;
 use shors::transport::{rpc, Context};
 use std::cell::{OnceCell, RefCell};
 use std::ffi::c_int;
+use std::io;
+use std::time::Duration;
 use tarantool::clock;
 use tarantool::error::{BoxError, TarantoolErrorCode};
 use tarantool::index::IndexOptions;
 use tarantool::space::{Field, Space};
-use tarantool::tuple::{FunctionArgs, FunctionCtx, Tuple};
+use tarantool::tuple::{Encode, FunctionArgs, FunctionCtx, Tuple};
+use url::Url;
 
 const CACHE_SPACE: &str = "forecast_cache";
-pub const CACHE_GET_ROUTE: &str = "/forecast/cache/get";
-pub const CACHE_PUT_ROUTE: &str = "/forecast/cache/put";
+pub(super) const FORECAST_ROUTE: &str = "/forecast/shard";
 
 const CACHE_TTL_SECONDS_DEFAULT: f64 = 600.0;
 const MAX_CACHE_ENTRIES_PER_SHARD_DEFAULT: usize = 10_000;
 
-#[derive(Clone, Copy, Deserialize)]
+const OPEN_METEO_FORECAST_URL_DEFAULT: &str = "https://api.open-meteo.com/v1/forecast";
+const OPEN_METEO_TIMEOUT_DEFAULT: Duration = Duration::from_secs(10);
+const OPEN_METEO_CURRENT_DEFAULT: &str = "temperature_2m";
+
+#[derive(Clone, Deserialize)]
 #[serde(default)]
-struct StorageConfig {
+pub(super) struct StorageConfig {
     #[serde(deserialize_with = "StorageConfig::deserialize_cache_ttl_seconds")]
     cache_ttl_seconds: f64,
     #[serde(deserialize_with = "StorageConfig::deserialize_max_cache_entries_per_shard")]
     max_cache_entries_per_shard: usize,
+    #[serde(deserialize_with = "StorageConfig::deserialize_upstream_url")]
+    pub(super) upstream_url: Url,
+    #[serde(
+        rename = "upstream_timeout_seconds",
+        deserialize_with = "StorageConfig::deserialize_upstream_timeout"
+    )]
+    pub(super) upstream_timeout: Duration,
+    #[serde(deserialize_with = "StorageConfig::deserialize_current")]
+    pub(super) current: Vec<String>,
 }
-
-const STORAGE_CONFIG_DEFAULT: StorageConfig = StorageConfig {
-    cache_ttl_seconds: CACHE_TTL_SECONDS_DEFAULT,
-    max_cache_entries_per_shard: MAX_CACHE_ENTRIES_PER_SHARD_DEFAULT,
-};
 
 impl Default for StorageConfig {
     fn default() -> Self {
-        STORAGE_CONFIG_DEFAULT
+        Self {
+            cache_ttl_seconds: CACHE_TTL_SECONDS_DEFAULT,
+            max_cache_entries_per_shard: MAX_CACHE_ENTRIES_PER_SHARD_DEFAULT,
+            upstream_url: Self::default_upstream_url(),
+            upstream_timeout: OPEN_METEO_TIMEOUT_DEFAULT,
+            current: Self::default_current(),
+        }
     }
 }
 
@@ -44,10 +61,28 @@ pub struct Coordinates {
     pub longitude: f64,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(super) struct ShardLocation {
+    pub coordinates: Coordinates,
+    pub bucket_id: i64,
+    pub position: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ShardForecast {
+    pub position: usize,
+    pub response: LocationResponse,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct ShardForecasts {
+    pub forecasts: Vec<ShardForecast>,
+    pub cache_hit: bool,
+}
+
 thread_local! {
-    static CACHE_RPC_SERVER: OnceCell<Server> = const { OnceCell::new() };
-    // Copy the settings before any operation that can yield so another fiber can apply config.
-    static STORAGE_CONFIG: RefCell<StorageConfig> = const { RefCell::new(STORAGE_CONFIG_DEFAULT) };
+    static FORECAST_RPC_SERVER: OnceCell<Server> = const { OnceCell::new() };
+    static STORAGE_CONFIG: RefCell<StorageConfig> = RefCell::new(StorageConfig::default());
 }
 
 #[tarantool::proc]
@@ -63,42 +98,70 @@ fn storage_apply_config(config: Option<StorageConfig>) -> tarantool::Result<bool
     Ok(true)
 }
 
-fn init_cache_rpc() -> Server {
+fn init_forecast_rpc() -> Server {
     let server = Server::new();
-    let get = rpc::route::Builder::new().with_path(CACHE_GET_ROUTE).build(
-        |_: &mut Context, request: rpc::Request| {
-            request
-                .parse()
-                .and_then(get_cache_entry)
-                .inspect_err(|error| tarantool::say_error!("Forecast cache read failed: {error}"))
+    let forecast = rpc::route::Builder::new().with_path(FORECAST_ROUTE).build(
+        |_: &mut Context, request: rpc::Request| -> tarantool::Result<_> {
+            let locations: Vec<ShardLocation> = request.parse()?;
+            Ok(fetch_shard_forecasts(&locations))
         },
     );
-    let put = rpc::route::Builder::new().with_path(CACHE_PUT_ROUTE).build(
-        |_: &mut Context, request: rpc::Request| {
-            request
-                .parse()
-                .and_then(|(coordinates, bucket_id, body, interval_end)| {
-                    put_cache_entry(coordinates, bucket_id, body, interval_end)
-                })
-                .inspect_err(|error| tarantool::say_error!("Forecast cache write failed: {error}"))
-        },
-    );
-    server.register(Box::new(get));
-    server.register(Box::new(put));
+    server.register(Box::new(forecast));
     server
+}
+
+fn fetch_shard_forecasts(locations: &[ShardLocation]) -> Result<ShardForecasts, ForecastError> {
+    let mut forecasts = Vec::with_capacity(locations.len());
+    let mut misses = Vec::new();
+    for location in locations {
+        let cached = get_cache_entry(location.coordinates)
+            .inspect_err(|error| tarantool::say_error!("Forecast cache read failed: {error}"));
+        if let Ok(Some(forecast)) = cached {
+            forecasts.push(ShardForecast {
+                position: location.position,
+                response: forecast,
+            });
+        } else {
+            misses.push(location);
+        }
+    }
+
+    let cache_hit = misses.is_empty();
+    if !cache_hit {
+        let coordinates: Vec<_> = misses.iter().map(|location| location.coordinates).collect();
+        // The upstream call can yield while another fiber applies configuration.
+        let config = STORAGE_CONFIG.with(|current| current.borrow().clone());
+        let fetched = upstream::fetch_forecasts(&coordinates, &config)?;
+        // Use the requested coordinates as cache keys. Open-Meteo reports grid-cell centers.
+        for (location, forecast) in misses.into_iter().zip(fetched) {
+            if let Err(error) = put_cache_entry(location.coordinates, location.bucket_id, &forecast)
+            {
+                tarantool::say_error!("Forecast cache write failed: {error}");
+            }
+            forecasts.push(ShardForecast {
+                position: location.position,
+                response: forecast,
+            });
+        }
+    }
+
+    Ok(ShardForecasts {
+        forecasts,
+        cache_hit,
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn rpc_handler(ctx: FunctionCtx, args: FunctionArgs) -> c_int {
-    CACHE_RPC_SERVER.with(|server| server.get_or_init(init_cache_rpc).handle(ctx, args))
+    FORECAST_RPC_SERVER.with(|server| server.get_or_init(init_forecast_rpc).handle(ctx, args))
 }
 
 #[tarantool::proc]
 pub fn storage_init() -> tarantool::Result<bool> {
     tarantool::say_info!("Initializing forecast cache storage");
     create_schema()?;
-    CACHE_RPC_SERVER.with(|server| {
-        server.get_or_init(init_cache_rpc);
+    FORECAST_RPC_SERVER.with(|server| {
+        server.get_or_init(init_forecast_rpc);
     });
     tarantool::say_info!("Forecast cache schema and RPC routes are ready");
     Ok(true)
@@ -159,15 +222,18 @@ fn create_schema() -> tarantool::Result<()> {
     Ok(())
 }
 
-#[derive(serde::Deserialize)]
+// Field order matches the forecast_cache space format.
+#[derive(Deserialize, Serialize)]
 pub struct CacheRecord {
     pub latitude: f64,
     pub longitude: f64,
-    pub _bucket_id: IgnoredAny,
+    pub bucket_id: i64,
     pub body: ByteBuf,
     pub expires_at: f64,
-    pub _last_access: IgnoredAny,
+    pub last_access: f64,
 }
+
+impl Encode for CacheRecord {}
 
 fn cache_space() -> tarantool::Result<Space> {
     Space::find(CACHE_SPACE).ok_or_else(|| {
@@ -179,7 +245,7 @@ fn cache_space() -> tarantool::Result<Space> {
     })
 }
 
-fn get_cache_entry(coordinates: Coordinates) -> tarantool::Result<Option<ByteBuf>> {
+fn get_cache_entry(coordinates: Coordinates) -> tarantool::Result<Option<LocationResponse>> {
     let now = clock::time();
     let space = cache_space()?;
     let key = (coordinates.latitude, coordinates.longitude);
@@ -191,27 +257,31 @@ fn get_cache_entry(coordinates: Coordinates) -> tarantool::Result<Option<ByteBuf
         space.delete(&key)?;
         return Ok(None);
     }
+    let forecast = serde_json::from_slice(&entry.body).map_err(io::Error::from)?;
     // A hit refreshes the LRU position while the original expiration time still applies.
     space.update(&key, [("=", "last_access", now)])?;
-    Ok(Some(entry.body))
+    Ok(Some(forecast))
 }
 
 fn put_cache_entry(
     coordinates: Coordinates,
-    bucket_id: u64,
-    body: ByteBuf,
-    interval_end: i64,
+    bucket_id: i64,
+    forecast: &LocationResponse,
 ) -> tarantool::Result<bool> {
-    let config = STORAGE_CONFIG.with(|current| *current.borrow());
+    let (cache_ttl_seconds, max_cache_entries_per_shard) = STORAGE_CONFIG.with(|current| {
+        let config = current.borrow();
+        (config.cache_ttl_seconds, config.max_cache_entries_per_shard)
+    });
     let now = clock::time();
-    let expires_at = (now + config.cache_ttl_seconds).min(interval_end as f64);
+    let expires_at = (now + cache_ttl_seconds).min(forecast.interval_end() as f64);
     if expires_at <= now {
         return Ok(false);
     }
+    let body = serde_json::to_vec(forecast).map_err(io::Error::from)?;
     let space = cache_space()?;
 
     let count = space.len()?;
-    let needs_eviction = count >= config.max_cache_entries_per_shard;
+    let needs_eviction = count >= max_cache_entries_per_shard;
 
     if needs_eviction {
         // Reclaim an expired entry before evicting a forecast that can still be served.
@@ -229,14 +299,14 @@ fn put_cache_entry(
         }
     }
 
-    space.replace(&(
-        coordinates.latitude,
-        coordinates.longitude,
+    space.replace(&CacheRecord {
+        latitude: coordinates.latitude,
+        longitude: coordinates.longitude,
         bucket_id,
-        body,
+        body: ByteBuf::from(body),
         expires_at,
-        now,
-    ))?;
+        last_access: now,
+    })?;
     Ok(true)
 }
 
@@ -276,5 +346,62 @@ impl StorageConfig {
             ));
         }
         Ok(max_entries)
+    }
+
+    fn default_upstream_url() -> Url {
+        Url::parse(OPEN_METEO_FORECAST_URL_DEFAULT).expect("valid default Open-Meteo URL")
+    }
+
+    fn default_current() -> Vec<String> {
+        vec![OPEN_METEO_CURRENT_DEFAULT.to_owned()]
+    }
+
+    fn deserialize_upstream_url<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Url, D::Error> {
+        let Some(upstream_url) = Option::<String>::deserialize(deserializer)? else {
+            return Ok(Self::default_upstream_url());
+        };
+        Url::parse(&upstream_url)
+            .ok()
+            .filter(|url| {
+                matches!(url.scheme(), "http" | "https") && url.has_host() && url.query().is_none()
+            })
+            .ok_or_else(|| {
+                de::Error::custom(
+                    "forecast_storage.upstream_url must be an HTTP(S) URL with a host and no query string",
+                )
+            })
+    }
+
+    fn deserialize_upstream_timeout<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Duration, D::Error> {
+        match Option::<u64>::deserialize(deserializer)? {
+            None => Ok(OPEN_METEO_TIMEOUT_DEFAULT),
+            Some(seconds) if seconds > 0 => Ok(Duration::from_secs(seconds)),
+            Some(_) => Err(de::Error::custom(
+                "forecast_storage.upstream_timeout_seconds must be a positive integer",
+            )),
+        }
+    }
+
+    fn deserialize_current<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<String>, D::Error> {
+        let Some(variables) = Option::<Vec<String>>::deserialize(deserializer)? else {
+            return Ok(Self::default_current());
+        };
+        if variables.is_empty() {
+            return Err(de::Error::custom(
+                "forecast_storage.current must be a non-empty list of variable names",
+            ));
+        }
+        if variables.iter().any(|variable| variable.contains(',')) {
+            return Err(de::Error::custom(
+                "forecast_storage.current must contain one variable name per entry, without commas",
+            ));
+        }
+        Ok(variables)
     }
 }
